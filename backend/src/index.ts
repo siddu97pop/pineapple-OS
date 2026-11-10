@@ -14,6 +14,7 @@ import {
   stopTerminalSession,
   authorizeTerminalSession,
   openTerminalStream,
+  attachTerminalSocket,
 } from './terminalHttp'
 import { initFileWatcher, addSSEClient } from './fileWatch'
 import { getStatusHandler, getSyncthingHandler } from './status'
@@ -38,6 +39,9 @@ const server = http.createServer(app)
 app.use(cors({
   origin: process.env.ALLOWED_ORIGINS?.split(',') || 'https://pineapple.lexitools.tech',
   methods: ['GET', 'POST', 'OPTIONS'],
+  // Without this the browser repeats the CORS preflight every 5 seconds, which
+  // doubles the round trips of the HTTP terminal transport while typing.
+  maxAge: 86400,
 }))
 app.use(express.json({ limit: '2mb' }))
 
@@ -158,12 +162,12 @@ app.get('/api/terminal/poll', requireTerminalSession, async (req, res) => {
 })
 
 app.post('/api/terminal/input', requireTerminalSession, (req, res) => {
-  const { sessionId, data } = req.body || {}
+  const { sessionId, data, seq } = req.body || {}
   if (typeof sessionId !== 'string' || typeof data !== 'string') {
     res.status(400).json({ error: 'sessionId and data are required' })
     return
   }
-  const ok = sendTerminalInput(sessionId, data)
+  const ok = sendTerminalInput(sessionId, data, seq)
   if (!ok) {
     res.status(404).json({ error: 'terminal session not found' })
     return
@@ -253,6 +257,19 @@ server.on('upgrade', (request, socket, head) => {
     try {
       const urlParams = new URL(request.url, 'http://x').searchParams
       token = urlParams.get('token')
+
+      // Current clients attach to a session created by /api/terminal/start,
+      // authorised by its capability. The token path below is the older
+      // one-PTY-per-socket protocol, kept for cached frontend bundles.
+      const sessionId = urlParams.get('sessionId')
+      if (sessionId) {
+        const capability = urlParams.get('capability') || ''
+        const since = Number(urlParams.get('since') || '0')
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          attachTerminalSocket(sessionId, capability, since, ws)
+        })
+        return
+      }
     } catch {}
 
     // Log JWT header algorithm for debugging

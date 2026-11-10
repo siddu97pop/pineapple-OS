@@ -3,6 +3,7 @@ import { v4 as uuidv4 } from 'uuid'
 import path from 'path'
 import crypto from 'crypto'
 import type { Response } from 'express'
+import { WebSocket } from 'ws'
 import { buildPtyEnv } from './ptyEnv'
 import { ptyScopeConfig, spawnPty } from './ptySpawn'
 
@@ -11,8 +12,21 @@ const OBSIDIAN_PATH = process.env.CLAUDE_MD_PATH
   ? path.dirname(process.env.CLAUDE_MD_PATH)
   : '/data/obsidian'
 const MAX_BUFFERED_CHUNKS = 2000
-// Kill sessions with no poll or input activity for this long (ms).
-const SESSION_IDLE_TIMEOUT_MS = parseInt(process.env.SESSION_IDLE_TIMEOUT_MS || String(10 * 60 * 1000))
+// Kill sessions with no attached client or input activity for this long (ms).
+// This is also how long a shell survives a dropped connection or a sleeping
+// laptop, waiting for the browser to reattach.
+const SESSION_IDLE_TIMEOUT_MS = parseInt(process.env.SESSION_IDLE_TIMEOUT_MS || String(30 * 60 * 1000))
+// At the session limit, a session nobody has been attached to for this long
+// is evicted to make room for a new one.
+const EVICT_DETACHED_AFTER_MS = 30_000
+// PTY output arrives in many small reads; batch them so one screen redraw is
+// one frame on the wire instead of dozens.
+const OUTPUT_COALESCE_MS = 4
+// App-level ping so the browser can tell a silently dead socket from an idle
+// one. The protocol-level ping/pong does the same for the server.
+const WS_PING_INTERVAL_MS = 20_000
+// Close code telling the browser its session no longer exists.
+const WS_SESSION_GONE = 4404
 
 interface OutputChunk {
   seq: number
@@ -28,7 +42,9 @@ interface TerminalSession {
   alive: boolean
   waiters: Set<PollWaiter>
   streams: Set<StreamClient>
+  sockets: Set<WebSocket>
   lastActivityAt: number
+  lastInputSeq: number
 }
 
 interface PollWaiter {
@@ -97,6 +113,21 @@ function broadcastStreamEvent(session: TerminalSession, event: OutputChunk): voi
     }
     writeSse(stream.response, 'output', event)
   }
+  if (session.sockets.size > 0) {
+    const frame = JSON.stringify(event)
+    for (const socket of session.sockets) {
+      if (socket.readyState === WebSocket.OPEN) socket.send(frame)
+    }
+  }
+}
+
+function closeSockets(session: TerminalSession, exited: boolean): void {
+  for (const socket of Array.from(session.sockets)) {
+    session.sockets.delete(socket)
+    if (socket.readyState !== WebSocket.OPEN) continue
+    if (exited) socket.send(JSON.stringify({ exit: true }))
+    socket.close(1000)
+  }
 }
 
 function normalizeSince(since: number): number {
@@ -128,7 +159,13 @@ function flushWaiters(session: TerminalSession): void {
 
 export function startTerminalSession(): { sessionId: string; capability: string } {
   if (sessions.size >= MAX_PTY_SESSIONS) {
-    throw new Error('Session limit reached')
+    const now = Date.now()
+    const abandoned = Array.from(sessions.values())
+      .filter((s) => s.streams.size === 0 && s.sockets.size === 0 && now - s.lastActivityAt > EVICT_DETACHED_AFTER_MS)
+      .sort((a, b) => a.lastActivityAt - b.lastActivityAt)[0]
+    if (!abandoned) throw new Error('Session limit reached')
+    console.log('[HTTP-PTY] evicting detached session', { sessionId: abandoned.id })
+    stopTerminalSession(abandoned.id)
   }
 
   const id = uuidv4()
@@ -150,7 +187,9 @@ export function startTerminalSession(): { sessionId: string; capability: string 
     alive: true,
     waiters: new Set(),
     streams: new Set(),
+    sockets: new Set(),
     lastActivityAt: Date.now(),
+    lastInputSeq: 0,
   }
 
   console.log('[HTTP-PTY] started', {
@@ -167,16 +206,28 @@ export function startTerminalSession(): { sessionId: string; capability: string 
     console.error('[HTTP-PTY] error', { sessionId: id, message: err.message })
   })
 
-  pty.onData((data) => {
-    const event = { seq: session.nextSeq, data }
+  let pendingOutput = ''
+  let outputTimer: NodeJS.Timeout | undefined
+  const flushOutput = () => {
+    outputTimer = undefined
+    if (!pendingOutput) return
+    const event = { seq: session.nextSeq, data: pendingOutput }
+    pendingOutput = ''
     session.chunks.push(event)
     session.nextSeq += 1
     trimChunks(session)
     flushWaiters(session)
     broadcastStreamEvent(session, event)
+  }
+
+  pty.onData((data) => {
+    pendingOutput += data
+    if (outputTimer === undefined) outputTimer = setTimeout(flushOutput, OUTPUT_COALESCE_MS)
   })
 
   pty.onExit(({ exitCode, signal }) => {
+    clearTimeout(outputTimer)
+    flushOutput()
     session.alive = false
     console.log('[HTTP-PTY] exited', {
       sessionId: id,
@@ -191,6 +242,7 @@ export function startTerminalSession(): { sessionId: string; capability: string 
     trimChunks(session)
     flushWaiters(session)
     closeStreams(session)
+    closeSockets(session, true)
     // Keep the closed session briefly so the client can read final output.
     setTimeout(() => {
       sessions.delete(id)
@@ -242,6 +294,61 @@ export function openTerminalStream(sessionId: string, since: number, response: R
   return true
 }
 
+// WebSocket transport for an existing session. The PTY belongs to the session,
+// not the socket: when the socket drops the shell keeps running, and the
+// browser reattaches (over WebSocket or the HTTP stream) with the last sequence
+// number it saw to replay whatever it missed.
+export function attachTerminalSocket(sessionId: string, capability: string, since: number, socket: WebSocket): void {
+  if (!authorizeTerminalSession(sessionId, capability)) {
+    socket.close(WS_SESSION_GONE, 'terminal session not found')
+    return
+  }
+  const session = sessions.get(sessionId)!
+
+  socket.send(JSON.stringify({ ready: true }))
+  const fromSeq = normalizeSince(since)
+  for (const event of session.chunks) {
+    if (event.seq > fromSeq) socket.send(JSON.stringify(event))
+  }
+  session.sockets.add(socket)
+
+  let awaitingPong = false
+  const pingTimer = setInterval(() => {
+    if (socket.readyState !== WebSocket.OPEN) return
+    if (awaitingPong) {
+      // No reply to the previous ping: the connection is dead.
+      socket.terminate()
+      return
+    }
+    awaitingPong = true
+    socket.ping()
+    socket.send('{"ping":true}')
+  }, WS_PING_INTERVAL_MS)
+
+  socket.on('pong', () => {
+    awaitingPong = false
+    session.lastActivityAt = Date.now()
+  })
+
+  socket.on('message', (raw: Buffer | string) => {
+    try {
+      const message = JSON.parse(raw.toString())
+      if (message.type === 'input' && typeof message.data === 'string') {
+        sendTerminalInput(sessionId, message.data, message.seq)
+      } else if (message.type === 'resize') {
+        resizeTerminal(sessionId, Number(message.cols), Number(message.rows))
+      }
+    } catch {}
+  })
+
+  const detach = () => {
+    clearInterval(pingTimer)
+    session.sockets.delete(socket)
+  }
+  socket.on('close', detach)
+  socket.on('error', detach)
+}
+
 export async function pollTerminalSession(
   sessionId: string,
   since: number,
@@ -280,10 +387,16 @@ export async function pollTerminalSession(
   })
 }
 
-export function sendTerminalInput(sessionId: string, data: string): boolean {
+// seq lets the browser safely resend input whose request failed: a payload
+// that did arrive the first time is acknowledged again but not typed twice.
+export function sendTerminalInput(sessionId: string, data: string, seq?: unknown): boolean {
   const session = sessions.get(sessionId)
   if (!session || !session.alive) return false
   session.lastActivityAt = Date.now()
+  if (typeof seq === 'number') {
+    if (seq <= session.lastInputSeq) return true
+    session.lastInputSeq = seq
+  }
   session.pty.write(data)
   return true
 }
@@ -303,6 +416,7 @@ export function stopTerminalSession(sessionId: string): void {
   session.alive = false
   flushWaiters(session)
   closeStreams(session)
+  closeSockets(session, false)
   try {
     session.pty.kill('SIGHUP')
   } catch {}
