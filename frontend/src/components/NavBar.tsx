@@ -128,7 +128,7 @@ export function NavBar({ viewMode, onViewModeChange }: NavBarProps = {}) {
         )}
         <ThemeToggle />
         <a
-          href="https://dash.lexitools.tech"
+          href="https://dash.siddu97pop.com"
           target="_blank"
           rel="noopener noreferrer"
           className="text-electric text-sm border border-electric/40 hover:bg-electric/10 px-4 py-1 rounded-full transition-all duration-200 cursor-pointer"

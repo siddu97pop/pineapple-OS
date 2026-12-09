@@ -1,7 +1,7 @@
 http:
   routers:
     pineapple-api:
-      rule: "Host(`pineapple-api.lexitools.tech`)"
+      rule: "Host(`pineapple-api.lexitools.tech`) || Host(`pineapple-api.siddu97pop.com`)"
       entryPoints:
         - websecure
       service: pineapple-api-svc

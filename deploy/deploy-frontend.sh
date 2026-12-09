@@ -6,4 +6,4 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 echo "==> Deploying frontend to Vercel..."
 cd "$PROJECT_DIR/frontend"
 vercel --prod
-echo "Done! Check https://pineapple.lexitools.tech"
+echo "Done! Check https://pineapple.siddu97pop.com"

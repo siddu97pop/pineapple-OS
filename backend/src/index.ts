@@ -37,7 +37,7 @@ const app = express()
 const server = http.createServer(app)
 
 app.use(cors({
-  origin: process.env.ALLOWED_ORIGINS?.split(',') || 'https://pineapple.lexitools.tech',
+  origin: process.env.ALLOWED_ORIGINS?.split(',') || ['https://pineapple.lexitools.tech', 'https://pineapple.siddu97pop.com'],
   methods: ['GET', 'POST', 'OPTIONS'],
   // Without this the browser repeats the CORS preflight every 5 seconds, which
   // doubles the round trips of the HTTP terminal transport while typing.
