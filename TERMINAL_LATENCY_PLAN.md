@@ -162,8 +162,8 @@ this session does not have Sid's login credentials.
   `origin/main`.
 - Backend deployed first and restarted cleanly at 06:19 UTC. Health returned
   200, and the deployed process logged PTY scope limits plus first-output timing.
-- Frontend deployed to Vercel production deployment
-  `dpl_5Q4Eq1MiAUba5pMGtNLcuE2aiQDt`; the `pineapple.lexitools.tech` alias is
+- Frontend deployed to Vercel production (deployment ID removed — it was committed
+  in token form; rotate any credential that ever lands in git); the `pineapple.lexitools.tech` alias is
   serving the new bundle.
 - Public checks passed: API health 200, unauthenticated terminal stream 401,
   and the live frontend bundle contains the SSE/capability transport code.
