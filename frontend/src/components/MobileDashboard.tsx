@@ -4,11 +4,12 @@ import { SessionsFeed } from './SessionsFeed'
 import { CheckpointQueue } from './CheckpointQueue'
 import { AgentMonitor } from './AgentMonitor'
 import { MobileGraphView } from './MobileGraphView'
+import { Terminal } from './Terminal'
 import { DotGrid } from './DotGrid'
 import { useUptime, formatUptime } from '../hooks/useUptime'
 import { useSyncthingStatus } from '../hooks/useSyncthingStatus'
 
-type MobileTab = 'sessions' | 'agents' | 'graph'
+type MobileTab = 'terminal' | 'sessions' | 'agents' | 'graph'
 
 function StatusRow() {
   const uptime = useUptime()
@@ -59,7 +60,7 @@ function TabBar({
 }) {
   return (
     <div className="flex border-b border-navy-600/40 flex-shrink-0">
-      {(['sessions', 'agents', 'graph'] as MobileTab[]).map(tab => (
+      {(['terminal', 'sessions', 'agents', 'graph'] as MobileTab[]).map(tab => (
         <button
           key={tab}
           onClick={() => onSwitch(tab)}
@@ -85,25 +86,59 @@ function TabBar({
   )
 }
 
+// The on-screen keyboard covers the page without resizing it (iOS), so size the
+// layout to the visible area to keep the prompt and key bar above it.
+function useVisibleHeight(): number | null {
+  const [height, setHeight] = useState<number | null>(null)
+
+  useEffect(() => {
+    const viewport = window.visualViewport
+    if (!viewport) return
+    const update = () => {
+      setHeight(Math.round(viewport.height * viewport.scale))
+      if (viewport.scale === 1) window.scrollTo(0, 0)
+    }
+    update()
+    viewport.addEventListener('resize', update)
+    return () => viewport.removeEventListener('resize', update)
+  }, [])
+
+  return height
+}
+
 export function MobileDashboard() {
   const [tab, setTab] = useState<MobileTab>('sessions')
   const [pendingCount, setPendingCount] = useState(0)
+  // The shell starts on first visit, then stays mounted across tab switches.
+  const [terminalOpened, setTerminalOpened] = useState(false)
+  const height = useVisibleHeight()
+
+  const switchTab = (next: MobileTab) => {
+    if (next === 'terminal') setTerminalOpened(true)
+    setTab(next)
+  }
 
   useEffect(() => {
     document.title = pendingCount > 0 ? `[${pendingCount}] Pineapple OS` : 'Pineapple OS'
   }, [pendingCount])
 
   return (
-    <div className="h-screen flex flex-col overflow-hidden">
+    <div className="flex flex-col overflow-hidden" style={{ height: height ?? '100dvh' }}>
       <DotGrid />
       <NavBar />
 
       {/* pt-12 = NavBar height */}
       <div className="pt-12 flex flex-col flex-1 min-h-0">
-        <StatusRow />
-        <TabBar active={tab} onSwitch={setTab} pendingCount={pendingCount} />
+        {tab !== 'terminal' && <StatusRow />}
+        <TabBar active={tab} onSwitch={switchTab} pendingCount={pendingCount} />
 
-        <div className="flex-1 min-h-0 overflow-y-auto">
+        {terminalOpened && (
+          <div className={tab === 'terminal' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+            <Terminal touch isActive={tab === 'terminal'} className="flex-1 min-h-0 rounded-none border-0" />
+          </div>
+        )}
+
+        <div className={tab === 'terminal' ? 'hidden' : 'flex-1 min-h-0 overflow-y-auto'}>
           {tab === 'sessions' && (
             <div className="h-full animate-fade-in">
               <SessionsFeed />

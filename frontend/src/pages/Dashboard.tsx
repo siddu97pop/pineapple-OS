@@ -31,10 +31,14 @@ function loadTreeHeight(): number {
   return TREE_DEFAULT
 }
 
+// The second clause keeps a phone in landscape on this layout: switching to the
+// desktop one would remount the terminal and end its shell.
+const MOBILE_QUERY = '(max-width: 767px), (max-height: 500px) and (pointer: coarse)'
+
 function useIsMobile(): boolean {
-  const [mobile, setMobile] = useState(() => window.innerWidth < 768)
+  const [mobile, setMobile] = useState(() => window.matchMedia(MOBILE_QUERY).matches)
   useEffect(() => {
-    const mq = window.matchMedia('(max-width: 767px)')
+    const mq = window.matchMedia(MOBILE_QUERY)
     const handler = (e: MediaQueryListEvent) => setMobile(e.matches)
     mq.addEventListener('change', handler)
     return () => mq.removeEventListener('change', handler)

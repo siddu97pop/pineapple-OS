@@ -5,6 +5,7 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { supabase } from '../lib/supabase'
 import { BASE_URL, MAC_BASE_URL, MAC_DIRECT_WS_URL, MAC_WS_URL, VPS_BASE_URL, VPS_WS_URL, WS_URL } from '../lib/api'
+import { TouchKeys } from './TouchKeys'
 import { createTerminalSession, type TerminalSession, type TerminalStatus } from '../lib/terminalSession'
 
 const FONT_FAMILY = 'JetBrains Mono, Fira Code, monospace'
@@ -56,9 +57,11 @@ interface TerminalProps {
   isActive?: boolean
   // Which machine's backend this terminal connects to.
   host?: 'vps' | 'mac'
+  // Phone layout: smaller text and an on-screen key bar.
+  touch?: boolean
 }
 
-export function Terminal({ className = '', isActive = true, host = 'mac' }: TerminalProps) {
+export function Terminal({ className = '', isActive = true, host = 'mac', touch = false }: TerminalProps) {
   const apiBase = host === 'vps' && VPS_BASE_URL ? VPS_BASE_URL
     : host === 'mac' && MAC_BASE_URL ? MAC_BASE_URL : BASE_URL
   const wsBase = host === 'vps' && VPS_WS_URL ? VPS_WS_URL
@@ -76,6 +79,14 @@ export function Terminal({ className = '', isActive = true, host = 'mac' }: Term
 
   const [status, setStatus] = useState<TerminalStatus>('connecting')
   const [reconnectIn, setReconnectIn] = useState(0)
+  // Sticky Ctrl from the key bar: applies to the next typed character.
+  const [ctrlArmed, setCtrlArmed] = useState(false)
+  const ctrlArmedRef = useRef(false)
+
+  const armCtrl = useCallback((armed: boolean) => {
+    ctrlArmedRef.current = armed
+    setCtrlArmed(armed)
+  }, [])
 
   const writeOutput = useCallback((data: string) => {
     if (!isActiveRef.current) {
@@ -128,7 +139,7 @@ export function Terminal({ className = '', isActive = true, host = 'mac' }: Term
     const term = new XTerm({
       theme: buildXtermTheme(),
       fontFamily: FONT_FAMILY,
-      fontSize: 14,
+      fontSize: touch ? 12 : 14,
       lineHeight: 1.5,
       cursorBlink: true,
       scrollback: 5000,
@@ -176,7 +187,7 @@ export function Terminal({ className = '', isActive = true, host = 'mac' }: Term
     // overflows the container and the bottom rows (Claude's status line) are
     // clipped until the window is resized. xterm ignores a same-value option
     // set, hence the toggle.
-    void document.fonts?.load('14px "JetBrains Mono"').then(() => {
+    void document.fonts?.load(`${term.options.fontSize}px "JetBrains Mono"`).then(() => {
       if (isUnmountedRef.current) return
       term.options.fontFamily = 'monospace'
       term.options.fontFamily = FONT_FAMILY
@@ -197,6 +208,11 @@ export function Terminal({ className = '', isActive = true, host = 'mac' }: Term
     })
 
     const dataDisposable = term.onData((data) => {
+      if (ctrlArmedRef.current && data.length === 1) {
+        const code = data.toUpperCase().charCodeAt(0)
+        if (code >= 64 && code <= 95) data = String.fromCharCode(code & 31)
+        armCtrl(false)
+      }
       session.sendInput(data)
     })
 
@@ -259,13 +275,27 @@ export function Terminal({ className = '', isActive = true, host = 'mac' }: Term
   }, [])
 
   return (
-    <div className={`relative card overflow-hidden ${className}`}>
+    <div className={`relative card overflow-hidden flex flex-col ${className}`}>
       {/* Padding lives on a wrapper: FitAddon sizes the grid from the xterm
           parent's border-box height, so padding on the parent itself made
           the bottom row overflow and get clipped. */}
-      <div className="absolute inset-0 p-2">
-        <div ref={containerRef} className="h-full w-full" />
+      <div className="relative flex-1 min-h-0">
+        <div className="absolute inset-0 p-2">
+          <div ref={containerRef} className="h-full w-full" />
+        </div>
       </div>
+
+      {touch && (
+        <TouchKeys
+          ctrlArmed={ctrlArmed}
+          onCtrl={() => armCtrl(!ctrlArmedRef.current)}
+          onKey={(sequence) => {
+            armCtrl(false)
+            sessionRef.current?.sendInput(sequence)
+          }}
+          applicationCursor={() => xtermRef.current?.modes.applicationCursorKeysMode ?? false}
+        />
+      )}
 
       {status === 'connecting' && (
         <div className="absolute inset-0 flex items-center justify-center bg-navy-950/80 z-10">
